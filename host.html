@@ -829,6 +829,7 @@ p { margin: 0; line-height: 1.7; }
 
 <div class="confetti" id="confetti"></div>
 
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 /* سُؤال — الأساس المشترك: تخزين محلي، أشكال، أدوات واجهة */
 'use strict';
@@ -1148,6 +1149,226 @@ function openStream(path, handlers) {
 
 </script>
 <script>
+/* سُؤال — وضع السحابة: الغرف الحية على استضافة ثابتة عبر MQTT عام (بدون سيرفر) */
+'use strict';
+(function () {
+  const HOSTNAME = location.hostname;
+  const CLOUD = /github\.io$/.test(HOSTNAME) || /pages\.dev$/.test(HOSTNAME) || new URLSearchParams(location.search).has('cloud');
+  if (!CLOUD) return;
+  window.SOAL_CLOUD_MODE = true;
+
+  const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+  const T = (pin, s) => 'soal/v2/' + pin + '/' + s;
+  const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n))).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const REVEAL_MS = 6000;
+  const LEADERBOARD_MS = 6000;
+
+  let client = null;
+  const LOG = [];
+  window.__soalLog = LOG;
+  window.__soalClient = () => client;
+  function broker(onReady) {
+    if (client) { onReady(client); return; }
+    client = mqtt.connect(BROKER, { clientId: 'soal_' + rnd(8), clean: true, connectTimeout: 9000, reconnectPeriod: 2500, keepalive: 30 });
+    client.on('connect', () => { LOG.push('connected'); onReady(client); });
+    client.on('error', (e) => LOG.push('err:' + e.message));
+    client.on('message', (t, pl) => LOG.push('msg:' + t + ' ' + pl.toString().slice(0, 80)));
+    return client;
+  }
+  const pub = (topic, obj, retain) => client && client.publish(topic, JSON.stringify(obj), { qos: 0, retain: !!retain });
+
+  /* ------------------------------ المحرّك ------------------------------ */
+  class Engine {
+    constructor(quiz, pin) {
+      this.pin = pin;
+      this.quiz = quiz;
+      this.state = 'lobby';
+      this.qIndex = -1;
+      this.players = {};
+      this.answers = {};
+      this.qStart = 0;
+      this.qEnd = 0;
+      this.timer = null;
+    }
+    list() { return Object.values(this.players).map((p) => ({ id: p.id, name: p.name, score: p.score, connected: true, history: p.history })); }
+    hostSnap() {
+      const q = this.quiz.questions[this.qIndex];
+      const counts = [0, 0, 0, 0];
+      let answered = 0;
+      if (q && this.state !== 'lobby' && this.state !== 'podium') {
+        Object.values(this.answers).forEach((a) => { counts[a.option] = (counts[a.option] || 0) + 1; answered++; });
+      }
+      return {
+        role: 'host', pin: this.pin, state: this.state, serverNow: Date.now(),
+        quiz: { title: this.quiz.title, description: this.quiz.description, questionCount: this.quiz.questions.length },
+        qIndex: this.qIndex,
+        question: q && this.state !== 'lobby' ? { text: q.text, image: q.image, time: q.time, points: q.points, options: q.options } : null,
+        questionStartAt: this.qStart, questionEndsAt: this.qEnd,
+        answeredCount: answered, optionCounts: counts,
+        players: this.list().sort((a, b) => b.score - a.score),
+        questionsAll: this.quiz.questions.map((qq) => ({ text: qq.text, options: qq.options.map((o) => ({ text: o.text, correct: !!o.correct })) })),
+        results: this.state === 'reveal' || this.state === 'leaderboard' || this.state === 'podium'
+          ? Object.entries(this.answers).map(([pid, a]) => ({ playerId: pid, name: (this.players[pid] || {}).name || '', option: a.option, correct: a.correct, points: a.points, ms: a.ms })) : [],
+        correctIndex: q ? q.options.findIndex((o) => o.correct) : -1,
+        revealMs: REVEAL_MS, leaderboardMs: LEADERBOARD_MS,
+      };
+    }
+    playerSnap(pid) {
+      const p = this.players[pid];
+      if (!p) return null;
+      const q = this.quiz.questions[this.qIndex];
+      const mine = this.answers[pid];
+      const show = this.state === 'reveal' || this.state === 'leaderboard' || this.state === 'podium';
+      const ranked = this.list().sort((a, b) => b.score - a.score);
+      const rank = ranked.findIndex((x) => x.id === pid) + 1;
+      const counts = [0, 0, 0, 0];
+      let answered = 0;
+      if (q && this.qIndex >= 0) Object.values(this.answers).forEach((a) => { counts[a.option] = (counts[a.option] || 0) + 1; answered++; });
+      return {
+        role: 'player', pin: this.pin, state: this.state, serverNow: Date.now(),
+        me: { id: p.id, name: p.name, score: p.score, rank, totalPlayers: Object.keys(this.players).length },
+        quiz: { title: this.quiz.title, questionCount: this.quiz.questions.length },
+        qIndex: this.qIndex,
+        question: q && this.qIndex >= 0 ? { text: q.text, image: q.image, time: q.time, points: q.points,
+          options: q.options.map((o, i) => ({ text: o.text, correct: show ? o.correct : undefined, index: i })) } : null,
+        questionStartAt: this.qStart, questionEndsAt: this.qEnd, answeredCount: answered,
+        optionCounts: show ? counts : null,
+        myAnswer: mine ? { option: mine.option, correct: mine.correct, points: mine.points, ms: mine.ms } : null,
+        correctIndex: show && q ? q.options.findIndex((o) => o.correct) : -1,
+        revealMs: REVEAL_MS, leaderboardMs: LEADERBOARD_MS,
+      };
+    }
+    broadcast() {
+      pub(T(this.pin, 'state'), this.hostSnap(), true);
+      Object.keys(this.players).forEach((pid) => {
+        const s = this.playerSnap(pid);
+        if (s) pub(T(this.pin, 'p/' + pid), s, true);
+      });
+      if (this.onUpdate) this.onUpdate(this.hostSnap());
+    }
+    clear() { if (this.timer) { clearTimeout(this.timer); this.timer = null; } }
+    begin(i) {
+      this.clear();
+      this.qIndex = i; this.answers = {}; this.state = 'question';
+      this.qStart = Date.now(); this.qEnd = this.qStart + this.quiz.questions[i].time * 1000;
+      const left = this.qEnd - Date.now();
+      this.timer = setTimeout(() => { if (this.state === 'question' && this.qIndex === i) this.reveal(); }, Math.max(0, left) + 80);
+      this.broadcast();
+    }
+    reveal() {
+      if (this.state !== 'question') return;
+      this.clear();
+      this.state = 'reveal';
+      Object.values(this.players).forEach((p) => { if (!this.answers[p.id]) this.answers[p.id] = { option: -1, ms: -1, correct: false, points: 0 }; });
+      Object.entries(this.answers).forEach(([pid, a]) => {
+        const p = this.players[pid];
+        if (!p) return;
+        p.score += a.points;
+        p.history.push({ qIndex: this.qIndex, option: a.option, correct: a.correct, points: a.points, ms: a.ms });
+      });
+      this.timer = setTimeout(() => { if (this.state === 'reveal') { this.state = 'leaderboard'; this.lbTimer(); this.broadcast(); } }, REVEAL_MS);
+      this.broadcast();
+    }
+    lbTimer() {
+      this.clear();
+      this.timer = setTimeout(() => { if (this.state === 'leaderboard') this.next(); }, LEADERBOARD_MS);
+    }
+    next() {
+      this.clear();
+      if (this.qIndex + 1 < this.quiz.questions.length) this.begin(this.qIndex + 1);
+      else { this.state = 'podium'; this.qStart = 0; this.qEnd = 0; this.broadcast(); }
+    }
+    action(a) {
+      if (a === 'start' && this.state === 'lobby') this.begin(0);
+      else if (a === 'skip' && this.state === 'question') this.reveal();
+      else if (a === 'leaderboard' && this.state === 'reveal') { this.clear(); this.state = 'leaderboard'; this.lbTimer(); this.broadcast(); }
+      else if (a === 'next' && (this.state === 'reveal' || this.state === 'leaderboard')) this.next();
+      else if (a === 'end') { this.clear(); this.state = 'ended'; this.broadcast(); }
+      else if (a === 'restart') { this.clear(); this.state = 'lobby'; this.qIndex = -1; this.answers = {}; Object.values(this.players).forEach((p) => { p.score = 0; p.history = []; }); this.broadcast(); }
+    }
+    addPlayer(id, name) {
+      if (this.state !== 'lobby' || this.players[id]) return;
+      this.players[id] = { id, name, score: 0, history: [] };
+      this.broadcast();
+    }
+    answer(id, option) {
+      if (this.state !== 'question' || this.answers[id]) return;
+      const now = Date.now();
+      if (now > this.qEnd + 300) return;
+      const q = this.quiz.questions[this.qIndex];
+      const idx = Number(option);
+      if (!(idx >= 0 && idx < q.options.length)) return;
+      const ms = Math.max(0, now - this.qStart);
+      const correct = !!q.options[idx].correct;
+      const ratio = Math.max(0, Math.min(1, 1 - ms / (q.time * 1000)));
+      this.answers[id] = { option: idx, ms, correct, points: correct ? Math.round(q.points * (0.5 + 0.5 * ratio)) : 0 };
+      this.broadcast();
+      const all = Object.values(this.players).every((p) => this.answers[p.id]);
+      if (all && Object.keys(this.players).length) { this.clear(); this.timer = setTimeout(() => { if (this.state === 'question') this.reveal(); }, 500); }
+    }
+  }
+
+  /* ------------------------------ المضيف ------------------------------ */
+  window.__cloudStartHost = function () {
+    const raw = localStorage.getItem('soal.pending') || localStorage.getItem('soal.lastQuiz');
+    let quiz;
+    try { quiz = JSON.parse(raw); } catch (e) { quiz = null; }
+    if (!quiz || !quiz.questions || !quiz.questions.length) {
+      document.body.innerHTML = '<div class="shell"><div class="card center" style="margin-top:60px"><h2>مفيش كويز</h2><p class="muted">ارجع للرئيسية واختار كويز واضغط «تشغيل».</p><p style="margin-top:14px"><a class="btn btn-primary" href="index.html">الرئيسية</a></p></div></div>';
+      return;
+    }
+    const pin = String(Math.floor(100000 + Math.random() * 900000));
+    const eng = new Engine(quiz, pin);
+    eng.onUpdate = (s) => { try { apply(s); } catch (e) {} };
+    window.__cloudAct = (a) => eng.action(a);
+    broker((c) => {
+      c.subscribe([T(pin, 'join'), T(pin, 'ans')]);
+      c.on('message', (topic, payload) => {
+        let m = null;
+        try { m = JSON.parse(payload.toString()); } catch (e) { return; }
+        if (!m) return;
+        if (topic === T(pin, 'join') && m.type === 'join') eng.addPlayer(String(m.id), String(m.name || '').slice(0, 24));
+        if (topic === T(pin, 'ans') && m.type === 'ans') eng.answer(String(m.id), m.option);
+      });
+      apply(eng.hostSnap());
+      eng.broadcast();
+      // أعد نشر الحالة كل ٥ ثواني عشان أي لاعب جديد يلقطها
+      setInterval(() => eng.broadcast(), 5000);
+    });
+  };
+
+  /* ------------------------------ اللاعب ------------------------------ */
+  window.__cloudJoin = function (name) {
+    const pin = (new URLSearchParams(location.search).get('pin') || '').replace(/\D/g, '').slice(0, 6) || localStorage.getItem('soal.lastPin');
+    if (!pin || pin.length !== 6) { toast('اكتب كود الغرفة'); return; }
+    localStorage.setItem('soal.lastPin', pin);
+    const id = rnd(6);
+    const myName = String(name || '').slice(0, 24);
+    localStorage.setItem('soal.player', JSON.stringify({ pin, id, name: myName }));
+    broker((c) => {
+      c.subscribe(T(pin, 'p/' + id));
+      c.on('message', (topic, payload) => {
+        if (topic !== T(pin, 'p/' + id)) return;
+        try { apply(JSON.parse(payload.toString())); } catch (e) {}
+      });
+      pub(T(pin, 'join'), { type: 'join', id, name: myName });
+      show('scr-wait');
+      $('#waitName').textContent = 'أهلاً ' + myName + '!';
+      $('#waitSub').textContent = 'بندوّر على الغرفة…';
+      setTimeout(() => pub(T(pin, 'join'), { type: 'join', id, name: myName }), 1500);
+      setTimeout(() => pub(T(pin, 'join'), { type: 'join', id, name: myName }), 4000);
+    });
+  };
+
+  window.__cloudAnswer = function (option) {
+    const saved = JSON.parse(localStorage.getItem('soal.player') || '{}');
+    if (!saved.id) return;
+    pub(T(saved.pin, 'ans'), { type: 'ans', id: saved.id, option });
+  };
+})();
+
+</script>
+<script>
 /* سُؤال — شاشة المضيف */
 'use strict';
 
@@ -1439,6 +1660,7 @@ function renderReview() {
 
 /* ------------------------------ أفعال ------------------------------ */
 async function act(action) {
+  if (window.__cloudAct) return window.__cloudAct(action);
   try {
     await api('/api/games/' + PIN + '/host', { method: 'POST', body: { token: TOKEN, action } });
   } catch (e) {
@@ -1510,7 +1732,10 @@ api('/api/info')
   })
   .catch(() => {});
 
-if (!PIN || !TOKEN) {
+if (window.SOAL_CLOUD_MODE && window.__cloudStartHost) {
+  window.__cloudStartHost();
+  requestAnimationFrame(tick);
+} else if (!PIN || !TOKEN) {
   document.body.innerHTML = '<div class="shell"><div class="card center" style="margin-top:60px"><h2>الرابط ناقص</h2><p class="muted">افتح الغرفة من صفحة الكويزات: اضغط «تشغيل».</p><p style="margin-top:14px"><a class="btn btn-primary" href="index.html">الرئيسية</a></p></div></div>';
 } else {
   connect();
